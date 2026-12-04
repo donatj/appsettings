@@ -64,6 +64,14 @@ func main() {
 
 Call `HasLeaf` or `HasTree` to check for a value or child tree without creating anything. Use `Delete` to remove a leaf and `DeleteTree` to remove a child tree.
 
+## Concurrency
+
+A tree, and every tree reached through it, can be used from multiple goroutines. This includes `Persist`. `IncrInt64` and `DecrInt64` are atomic, so concurrent calls on the same key never lose an update.
+
+`GetLeaves` and `GetTrees` return snapshots. Changing a returned map does not change the tree, and later changes to the tree do not show up in a map already returned. The trees inside a `GetTrees` result are still the live trees.
+
+`Persist` writes a copy of the tree taken as it runs. A change made while it runs may or may not be included. Calls to `Persist` are serialized.
+
 ## Persistence
 
 The default `FileSystemStorageAdapter` reads and writes the filename supplied to `NewAppSettings`. Changes stay in memory until `Persist` succeeds. Pass `OptionPrettyPrint` to write indented JSON instead of compact JSON.
