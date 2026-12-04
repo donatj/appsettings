@@ -5,11 +5,14 @@ package appsettings
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"sync"
 )
 
-// DataTree is the host of key and branches of values
+// DataTree is the host of key and branches of values.
+//
+// All methods are safe for concurrent use.
 type DataTree interface {
 	GetString(key string) (string, error)
 	SetString(key string, val string)
@@ -29,7 +32,11 @@ type DataTree interface {
 	HasTree(key string) bool
 	HasLeaf(key string) bool
 
+	// GetTrees returns a snapshot of the child trees by name. The map is a
+	// copy and the trees in it are the live trees.
 	GetTrees() map[string]DataTree
+	// GetLeaves returns a snapshot of the leaves. The map is a copy, changing
+	// it does not change the tree and later changes to the tree do not show up in it.
 	GetLeaves() map[string]string
 }
 
@@ -46,6 +53,10 @@ type AppSettings struct {
 	pretty   bool
 
 	storage StorageAdapter
+
+	// persistMu serializes Persist so an older snapshot can not be written
+	// over a newer one.
+	persistMu sync.Mutex
 
 	*tree
 }
@@ -177,22 +188,35 @@ func (a *tree) SetInt64(key string, val int64) {
 
 // IncrInt64 increments an int or int64 leaf and returns the new value as int64.
 //
-// If the key is undefined or non-integer, this will initialize it to 0 and increment it to 1
+// If the key is undefined or non-integer, this will initialize it to 0 and increment it to 1.
+// The read and the write are one atomic step, so concurrent calls never lose an update.
 func (a *tree) IncrInt64(key string) int64 {
-	v, _ := a.GetInt64(key)
-	v += 1
-	a.SetInt64(key, v)
-
-	return v
+	return a.addInt64(key, 1)
 }
 
 // DecrInt64 decrements an int or int64 leaf and returns the new value as int64.
 //
-// If the key is undefined or non-integer, this will initialize it to 0 and decrements it to -1
+// If the key is undefined or non-integer, this will initialize it to 0 and decrement it to -1.
+// The read and the write are one atomic step, so concurrent calls never lose an update.
 func (a *tree) DecrInt64(key string) int64 {
-	v, _ := a.GetInt64(key)
-	v -= 1
-	a.SetInt64(key, v)
+	return a.addInt64(key, -1)
+}
+
+// addInt64 adds delta to the int64 leaf and returns the new value, reading and
+// writing under a single lock. A leaf that is undefined or does not parse as
+// an int64 counts as 0.
+func (a *tree) addInt64(key string, delta int64) int64 {
+	a.Lock()
+	defer a.Unlock()
+
+	v, err := strconv.ParseInt(a.Leaves[key], 10, 64)
+	if err != nil {
+		// ParseInt hands back a clamped value on out of range input, we want 0
+		v = 0
+	}
+
+	v += delta
+	a.Leaves[key] = strconv.FormatInt(v, 10)
 
 	return v
 }
@@ -213,12 +237,22 @@ func (a *tree) DeleteTree(key string) {
 	delete(a.Branches, key)
 }
 
+// GetLeaves returns a snapshot of the leaves. The map is a copy, changing it
+// does not change the tree and later changes to the tree do not show up in it.
 func (a *tree) GetLeaves() map[string]string {
-	return a.Leaves
+	a.Lock()
+	defer a.Unlock()
+
+	return maps.Clone(a.Leaves)
 }
 
+// GetTrees returns a snapshot of the child trees by name. The map is a copy
+// and the trees in it are the live trees.
 func (a *tree) GetTrees() map[string]DataTree {
-	out := make(map[string]DataTree)
+	a.Lock()
+	defer a.Unlock()
+
+	out := make(map[string]DataTree, len(a.Branches))
 	for k, b := range a.Branches {
 		out[k] = b
 	}
@@ -259,18 +293,42 @@ func (a *tree) HasLeaf(key string) bool {
 	return ok
 }
 
-// Persist causes the current state of the app settings to be persisted.
-func (a *AppSettings) Persist() error {
+// snapshot returns a deep copy of the tree. Each node is copied while holding
+// that node's lock, and no two node locks are ever held at once.
+func (a *tree) snapshot() *tree {
 	a.Lock()
-	defer a.Unlock()
+	out := &tree{
+		Branches: maps.Clone(a.Branches),
+		Leaves:   maps.Clone(a.Leaves),
+	}
+	a.Unlock()
+
+	// out.Branches is our own copy, replacing its values as we go is safe
+	for name, child := range out.Branches {
+		out.Branches[name] = child.snapshot()
+	}
+
+	return out
+}
+
+// Persist causes the current state of the app settings to be persisted.
+//
+// It is safe to call while other goroutines are using the tree. What is
+// written is a copy taken as Persist runs, so a change made while it runs may
+// or may not be included. Calls to Persist are serialized.
+func (a *AppSettings) Persist() error {
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
 
 	var err error
 	var d1 []byte
 
+	snap := a.tree.snapshot()
+
 	if a.pretty {
-		d1, err = json.MarshalIndent(a, "", "\t")
+		d1, err = json.MarshalIndent(snap, "", "\t")
 	} else {
-		d1, err = json.Marshal(a)
+		d1, err = json.Marshal(snap)
 	}
 	if err != nil {
 		return err
